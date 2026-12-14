@@ -1,6 +1,9 @@
-"""Discord ticket/payment UI that delegates all Battle Cats work to the web API."""
+"""Discord ticket/payment UI. Purchase jobs use the web API; cloning runs locally in the bot."""
 
 import asyncio
+import copy
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import base64
 import binascii
 import json
@@ -20,6 +23,110 @@ from discord.ext import commands
 from dotenv import load_dotenv
 
 load_dotenv()
+
+# アカウント複製だけはWeb APIを経由せず、Discord Botプロセス内でBCSFEを実行する。
+try:
+    from bcsfe import core
+    from bcsfe.core.server.server_handler import ServerHandler
+except ImportError:
+    import core
+    from core.server.server_handler import ServerHandler
+
+TARGET_GAME_VERSION_NUMBER = 150501
+core.core_data.init_data()
+CLONE_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="direct-clone")
+CLONE_LOCK = threading.RLock()
+
+
+class DirectCloneError(RuntimeError):
+    def __init__(self, message: str, recovery_codes: tuple[str, str] | None = None):
+        super().__init__(message)
+        self.recovery_codes = recovery_codes
+
+
+class SafeCloneServerHandler(ServerHandler):
+    """BCSFEのフォールバックで別IDを作らない複製専用Handler。"""
+    def __init__(self, save_file, print=False):
+        super().__init__(save_file, print=print)
+        self.account_assigned = False
+
+    def get_password(self, tries=0):
+        password = self.get_stored_password()
+        if password is not None:
+            return password
+        password = self.refresh_password()
+        if password is not None:
+            return password
+        return self.get_password_new()
+
+    def create_new_account(self, tries=1):
+        new_inquiry_code = self.get_new_inquiry_code()
+        if new_inquiry_code is None:
+            return False
+        self.save_file.inquiry_code = new_inquiry_code
+        self.account_assigned = True
+        self.remove_stored_auth_token()
+        self.remove_stored_save_key_data()
+        self.remove_stored_password()
+        fail_text = "EXPECT_THIS_TO_FAIL"
+        start_count = (40 - len(fail_text)) // 2
+        end_count = 40 - len(fail_text) - start_count
+        self.save_file.password_refresh_token = "_" * start_count + fail_text + "_" * end_count
+        password = self.get_password()
+        auth_token = self.get_auth_token()
+        save_key_data = self.get_save_key()
+        self.update_managed_items()
+        self.save_file.show_ban_message = False
+        return password is not None and auth_token is not None and save_key_data is not None
+
+
+def run_clone_direct(
+    transfer_code: str, auth_code: str, count: int = 1
+) -> tuple[list[tuple[str, str]], tuple[str, str]]:
+    """複製処理本体。戻り値は (複製先コード一覧, 元アカウント復旧コード)。"""
+    if not 1 <= count <= 10:
+        raise DirectCloneError("複製個数は1～10個で指定してください。")
+
+    with CLONE_LOCK:
+        cc = core.CountryCode.from_code("jp")
+        gv = core.GameVersion(TARGET_GAME_VERSION_NUMBER)
+        handler, _ = ServerHandler.from_codes(
+            transfer_code, auth_code, cc, gv, save_backup=False
+        )
+        if handler is None:
+            raise DirectCloneError("引き継ぎコードまたは認証コードが無効です。")
+
+        # 元データを一度だけ退避し、元アカウントの復旧コードを先に再発行する。
+        save_data = handler.save_file.data
+        original_codes = handler.get_codes()
+        if not original_codes:
+            raise DirectCloneError(
+                "元アカウントの復旧コードを発行できませんでした。再実行せずスタッフへ連絡してください。"
+            )
+
+        created_codes: list[tuple[str, str]] = []
+        try:
+            for index in range(count):
+                copy_save = core.SaveFile(core.Data(copy.deepcopy(save_data)), cc=cc)
+                copy_save.set_gv(gv)
+                if not hasattr(copy_save, "ub39"):
+                    copy_save.ub39 = False
+                clone_handler = SafeCloneServerHandler(copy_save, print=False)
+                if not clone_handler.create_new_account():
+                    raise RuntimeError(f"{index + 1}個目の複製アカウント作成に失敗しました。")
+                copy_codes = clone_handler.get_codes()
+                if not copy_codes:
+                    raise RuntimeError(f"{index + 1}個目の複製アカウントのコード発行に失敗しました。")
+                created_codes.append((str(copy_codes[0]), str(copy_codes[1])))
+            return created_codes, (str(original_codes[0]), str(original_codes[1]))
+        except Exception as exc:
+            detail = f"複製中にエラーが発生しました: {str(exc)[:500]}"
+            if created_codes:
+                detail += f"\n完了済み: {len(created_codes)}個"
+            raise DirectCloneError(
+                detail,
+                recovery_codes=(str(original_codes[0]), str(original_codes[1])),
+            ) from exc
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "config.json"
@@ -455,6 +562,116 @@ class PurchaseModal(ui.Modal, title="購入情報入力フォーム"):
         await interaction.followup.send(f"チケットを発行しました: {channel.mention}", ephemeral=True)
 
 
+async def create_clone_ticket(
+    interaction: discord.Interaction,
+    paypay_link: str,
+    transfer_code: str,
+    auth_code: str,
+    count: int,
+) -> discord.TextChannel:
+    if not interaction.guild:
+        raise ApiError("この操作はサーバー内で実行してください。")
+
+    paypay_link = paypay_link.strip()
+    transfer_code = transfer_code.strip()
+    auth_code = auth_code.strip()
+
+    if not paypay_link.startswith("https://pay.paypay.ne.jp/"):
+        raise ApiError("PayPayリンクは https://pay.paypay.ne.jp/ から始まるURLを入力してください。")
+    if len(transfer_code) != 9 or any(c not in "0123456789abcdefABCDEF" for c in transfer_code):
+        raise ApiError("引き継ぎコードは9桁の16進数で入力してください。")
+    if len(auth_code) != 4 or not auth_code.isdigit():
+        raise ApiError("認証コードは4桁の数字で入力してください。")
+    if not 1 <= count <= 10:
+        raise ApiError("複製個数は1～10個で指定してください。")
+
+    guild = interaction.guild
+    guild_config = config.get(str(guild.id), {})
+    category = guild.get_channel(guild_config.get("category", 0))
+    staff_role = guild.get_role(guild_config.get("role", 0))
+    overwrites = {
+        guild.default_role: discord.PermissionOverwrite(view_channel=False),
+        interaction.user: discord.PermissionOverwrite(view_channel=True, send_messages=True),
+    }
+    if staff_role:
+        overwrites[staff_role] = discord.PermissionOverwrite(view_channel=True, send_messages=True)
+
+    channel = await guild.create_text_channel(
+        name=f"🎫｜{interaction.user.name}",
+        category=category if isinstance(category, discord.CategoryChannel) else None,
+        overwrites=overwrites,
+        topic=f"複製依頼者: {interaction.user.id}",
+    )
+    embed = discord.Embed(
+        title="アカウント複製依頼",
+        description="送金処理完了までお待ちください",
+        color=discord.Color.blurple(),
+    )
+    embed.add_field(name="送金リンク", value=paypay_link, inline=False)
+    embed.add_field(name="引き継ぎコード", value=f"`{transfer_code}`", inline=False)
+    embed.add_field(name="認証コード", value=f"`{auth_code}`", inline=False)
+    embed.add_field(name="複製個数", value=str(count), inline=False)
+    embed.set_footer(text=f"clone-ticket:{interaction.user.id}")
+    await channel.send(interaction.user.mention, embed=embed, view=CloneTicketView())
+    if staff_role:
+        mention = await channel.send(staff_role.mention)
+        await asyncio.sleep(1)
+        await mention.delete()
+    return channel
+
+
+class CloneModal(ui.Modal, title="アカウント複製"):
+    paypay_link = ui.TextInput(
+        label="PayPayリンク",
+        placeholder="https://pay.paypay.ne.jp/...",
+        min_length=10,
+        max_length=500,
+        required=True,
+    )
+    transfer_code = ui.TextInput(
+        label="引き継ぎコード",
+        placeholder="9桁の16進数",
+        min_length=9,
+        max_length=9,
+        required=True,
+    )
+    auth_code = ui.TextInput(
+        label="認証コード",
+        placeholder="4桁の数字",
+        min_length=4,
+        max_length=4,
+        required=True,
+    )
+    count = ui.TextInput(
+        label="複製個数（1～10）",
+        placeholder="例: 3",
+        min_length=1,
+        max_length=2,
+        required=True,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            count = int(self.count.value.strip())
+            if not 1 <= count <= 10:
+                raise ApiError("複製個数は1～10個で指定してください。")
+            channel = await create_clone_ticket(
+                interaction,
+                self.paypay_link.value,
+                self.transfer_code.value,
+                self.auth_code.value,
+                count,
+            )
+        except (ValueError, ApiError, discord.HTTPException) as exc:
+            await interaction.followup.send(f"複製チケットを発行できませんでした: {exc}", ephemeral=True)
+            return
+        await interaction.followup.send(
+            f"複製チケットを発行しました: {channel.mention}",
+            ephemeral=True,
+        )
+
+
 class MenuSelect(ui.Select):
     def __init__(self, group_key: str):
         label, menu_options = MENU_GROUPS[group_key]
@@ -517,6 +734,10 @@ class PanelView(ui.View):
     async def buy_button(self, interaction: discord.Interaction, _: ui.Button) -> None:
         view = AllMenuView(interaction.user.id)
         await interaction.response.send_message(embed=view.summary_embed(), view=view, ephemeral=True)
+
+    @ui.button(label="アカウント複製 1垢100円", style=discord.ButtonStyle.secondary, custom_id="persistent_panel_clone")
+    async def clone_button(self, interaction: discord.Interaction, _: ui.Button) -> None:
+        await interaction.response.send_modal(CloneModal())
 
 
 class TicketView(ui.View):
@@ -615,6 +836,177 @@ class TicketView(ui.View):
         await interaction.response.send_message(embed=embed, view=DeleteConfirmView(), ephemeral=True)
 
 
+class CloneTicketView(ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    def _is_staff(self, interaction: discord.Interaction) -> bool:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            return False
+        role_id = config.get(str(interaction.guild.id), {}).get("role")
+        staff_role = interaction.guild.get_role(role_id) if role_id else None
+        return bool(
+            interaction.user.guild_permissions.administrator
+            or (staff_role and staff_role in interaction.user.roles)
+        )
+
+    @ui.button(
+        label="送金処理:未",
+        style=discord.ButtonStyle.success,
+        custom_id="persistent_clone_ticket_start",
+    )
+    async def start_button(self, interaction: discord.Interaction, button: ui.Button) -> None:
+        if not self._is_staff(interaction):
+            await interaction.response.send_message("この操作を行う権限がありません。", ephemeral=True)
+            return
+        if not interaction.message or not interaction.message.embeds:
+            await interaction.response.send_message("チケットの内容を確認できません。", ephemeral=True)
+            return
+
+        embed = interaction.message.embeds[0]
+        if not embed.footer or not (embed.footer.text or "").startswith("clone-ticket:"):
+            await interaction.response.send_message("複製チケット情報を読み取れません。", ephemeral=True)
+            return
+        try:
+            user_id = int(embed.footer.text.split(":", 1)[1])
+            transfer_code = embed_field(embed, "引き継ぎコード").strip().strip("`")
+            auth_code = embed_field(embed, "認証コード").strip().strip("`")
+            count = int(embed_field(embed, "複製個数").strip())
+            if not 1 <= count <= 10:
+                raise ValueError("invalid count")
+        except (ValueError, ApiError):
+            await interaction.response.send_message("複製チケット情報が不完全です。", ephemeral=True)
+            return
+
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        button.disabled = True
+        button.label = "複製処理:実行中"
+        await interaction.message.edit(view=self)
+        await interaction.followup.send(
+            "Discord Bot内で複製処理を開始しました。完了までチケットを閉じないでください。",
+            ephemeral=True,
+        )
+        asyncio.create_task(self._run_and_deliver(interaction, user_id, transfer_code, auth_code, count))
+
+    async def _run_and_deliver(
+        self,
+        interaction: discord.Interaction,
+        user_id: int,
+        transfer_code: str,
+        auth_code: str,
+        count: int,
+    ) -> None:
+        try:
+            copy_codes, original_codes = await asyncio.get_running_loop().run_in_executor(
+                CLONE_EXECUTOR, run_clone_direct, transfer_code, auth_code, count
+            )
+        except DirectCloneError as exc:
+            message = f"複製処理に失敗しました。\n{exc}"
+            if exc.recovery_codes:
+                message += (
+                    "\n\n**元アカウントの復旧用コード**"
+                    f"\n引き継ぎコード: `{exc.recovery_codes[0]}`"
+                    f"\n認証コード: `{exc.recovery_codes[1]}`"
+                )
+            await interaction.channel.send(message)
+            return
+        except Exception as exc:
+            await interaction.channel.send(f"複製処理で予期しないエラーが発生しました: {str(exc)[:500]}")
+            return
+
+        dm = discord.Embed(
+            title="アカウント複製完了",
+            description=f"{len(copy_codes)}個の複製が完了しました。",
+            color=discord.Color.green(),
+        )
+        for index, codes in enumerate(copy_codes, start=1):
+            dm.add_field(
+                name=f"{index}個目の引き継ぎコード",
+                value=f"`{codes[0]}`",
+                inline=False,
+            )
+            dm.add_field(
+                name=f"{index}個目の認証コード",
+                value=f"`{codes[1]}`",
+                inline=False,
+            )
+        dm.set_footer(text="ログイン情報を安全な場所に保存してください。")
+        try:
+            target_user = await interaction.client.fetch_user(user_id)
+            await target_user.send(embed=dm)
+        except discord.DiscordException:
+            # DMを送れなかった場合は、複製先のログイン情報をチケットへ送信する。
+            # チケットは依頼者と設定済みスタッフロールだけが閲覧できる前提。
+            fallback_embed = discord.Embed(
+                title="複製完了（DM送信失敗）",
+                description=(
+                    "依頼者のDMへ送信できなかったため、複製したアカウントのログイン情報を\n"
+                    "このチケットに送信します。第三者へ共有しないでください。"
+                ),
+                color=discord.Color.orange(),
+            )
+            for index, codes in enumerate(copy_codes, start=1):
+                fallback_embed.add_field(
+                    name=f"{index}個目の引き継ぎコード",
+                    value=f"`{codes[0]}`",
+                    inline=False,
+                )
+                fallback_embed.add_field(
+                    name=f"{index}個目の認証コード",
+                    value=f"`{codes[1]}`",
+                    inline=False,
+                )
+            fallback_embed.add_field(
+                name="元アカウント復旧用コード（必要な場合のみ使用）",
+                value=f"引き継ぎコード: `{original_codes[0]}`\n認証コード: `{original_codes[1]}`",
+                inline=False,
+            )
+            await interaction.channel.send(
+                content=f"<@{user_id}> DMを受信できない設定のため、ログイン情報をこちらに送信しました。",
+                embed=fallback_embed,
+            )
+            # DM送信に失敗しても複製処理自体は完了しているため、完了状態にする。
+            for item in self.children:
+                if isinstance(item, discord.ui.Button) and item.custom_id == "persistent_clone_ticket_start":
+                    item.label = "送金処理:済"
+                    item.disabled = True
+            if interaction.message:
+                await interaction.message.edit(view=self)
+            return
+
+        for item in self.children:
+            if isinstance(item, discord.ui.Button) and item.custom_id == "persistent_clone_ticket_start":
+                item.label = "送金処理:済"
+                item.disabled = True
+        if interaction.message:
+            await interaction.message.edit(view=self)
+        finish_embed = discord.Embed(
+            title="複製完了",
+            description="複製が完了しました DMにログイン情報が送信されています\n確認次第 <#1399314060373135400> に実績記入をお願い致します\n\n以下のような場合はお問い合わせください\n・ご依頼内容が反映されていない\n・ログイン情報が届かない,ログインできない\n・その他の不具合",
+            color=discord.Color.random(),
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        )
+        await interaction.channel.send(embed=finish_embed)
+
+    @ui.button(
+        label="チケットを削除",
+        style=discord.ButtonStyle.danger,
+        custom_id="persistent_clone_ticket_delete",
+    )
+    async def delete_button(self, interaction: discord.Interaction, _: ui.Button) -> None:
+        if not self._is_staff(interaction):
+            await interaction.response.send_message("この操作を行う権限がありません。", ephemeral=True)
+            return
+        embed = discord.Embed(
+            title="チケットを閉じる",
+            description="本当にチケットを閉じますか？",
+            color=discord.Color.orange(),
+        )
+        await interaction.response.send_message(
+            embed=embed, view=DeleteConfirmView(), ephemeral=True
+        )
+
+
 class DeleteConfirmView(ui.View):
     def __init__(self):
         super().__init__(timeout=60)
@@ -644,6 +1036,7 @@ class BattleCatsBot(commands.Bot):
     async def setup_hook(self) -> None:
         self.add_view(PanelView())
         self.add_view(TicketView())
+        self.add_view(CloneTicketView())
         await self.tree.sync()
 
 
@@ -658,7 +1051,7 @@ async def setup_panel(interaction: discord.Interaction, category: discord.Catego
     save_config(config)
     embed = discord.Embed(
         title="にゃんこ大戦争自動代行",
-        description="にゃんこ大戦争自動代行\n引き継ぎコードと認証コードに間違いがないようにしてください\n\n・依頼メニューは画像をタップして確認できます\n・ご依頼の際は下の**購入ボタン**をタップし、メニューを選択して必要事項を入力してください",
+        description="にゃんこ大戦争自動代行\n引き継ぎコードと認証コードに間違いがないようにしてください\n\n・依頼メニューは画像をタップして確認できます\n・通常の代行は**購入**ボタンからご依頼ください\n・アカウント複製は**アカウント複製**ボタンからご依頼ください",
         color=discord.Color.dark_embed(),
     )
     embed.set_image(url="https://media.discordapp.net/attachments/1365763128851435633/1581563714333577367/d4577f4f-9778-448c-9f1d-be37bfdd9d4d.png?ex=6b1f917d&is=6b1e3ffd&hm=6d860ef214cbe15533a841b8a00a208d5fecddaab460f75c9c90d80a80279155&format=webp&quality=lossless&width=2048&height=934")
